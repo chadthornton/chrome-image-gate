@@ -1,7 +1,8 @@
 (() => {
   const PLACEHOLDER_CLASS = 'ctli-placeholder';
   const PROCESSED_ATTR = 'data-ctli-processed';
-  const LOADED_ATTR = 'data-ctli-loaded'; // marks images user has clicked to load
+  const LOADED_ATTR = 'data-ctli-loaded';
+  const LOADING_ATTR = 'data-ctli-loading';
   const ORIG_SRC_ATTR = 'data-ctli-original-src';
   const ORIG_SRCSET_ATTR = 'data-ctli-original-srcset';
   const BLANK_SRC = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=';
@@ -9,19 +10,18 @@
   let observer = null;
   let enabled = true;
 
-  function escapeRegex(str) {
-    return str.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-  }
-
   function processImage(img) {
     if (img.getAttribute(PROCESSED_ATTR)) return;
-    if (img.getAttribute(LOADED_ATTR)) return; // user already chose to load this
+    if (img.getAttribute(LOADED_ATTR)) return;
+    if (img.getAttribute(LOADING_ATTR)) return;
     const src = img.getAttribute('src') || '';
     if (!src || src.startsWith('data:') || src.startsWith('blob:')) return;
-    // Skip tiny tracking pixels
     const w = img.getAttribute('width');
     const h = img.getAttribute('height');
     if (w && h && parseInt(w) <= 2 && parseInt(h) <= 2) return;
+
+    // Mark processed first, before any DOM changes that trigger observer
+    img.setAttribute(PROCESSED_ATTR, '1');
 
     img.setAttribute(ORIG_SRC_ATTR, src);
     const srcset = img.getAttribute('srcset');
@@ -32,7 +32,6 @@
     img.setAttribute('src', BLANK_SRC);
     if (srcset) img.removeAttribute('srcset');
     img.classList.add(PLACEHOLDER_CLASS);
-    img.setAttribute(PROCESSED_ATTR, '1');
   }
 
   function preserveDimensions(img) {
@@ -59,24 +58,41 @@
     const origSrcset = img.getAttribute(ORIG_SRCSET_ATTR);
     if (!origSrc) return;
 
-    // Mark as user-loaded so observer won't re-process it
-    img.setAttribute(LOADED_ATTR, '1');
+    // Prevent observer from re-processing while we work
+    img.setAttribute(LOADING_ATTR, '1');
 
-    // Ask background to allow this URL through the network block
-    const urlPattern = escapeRegex(origSrc);
-    chrome.runtime.sendMessage({ type: 'allowImage', urlPattern }, () => {
-      if (chrome.runtime.lastError) {
-        // Fallback: just try setting src anyway
+    chrome.runtime.sendMessage({ type: 'allowImage', url: origSrc }, (resp) => {
+      if (chrome.runtime.lastError || !resp?.ok) {
+        // Allow rule failed — revert to placeholder state for retry
+        img.removeAttribute(LOADING_ATTR);
+        return;
       }
-      img.removeAttribute(PROCESSED_ATTR);
-      img.classList.remove(PLACEHOLDER_CLASS);
-      img.removeAttribute(ORIG_SRC_ATTR);
-      img.removeAttribute(ORIG_SRCSET_ATTR);
-      if (img.style.minWidth === '100px') img.style.minWidth = '';
-      if (img.style.minHeight === '60px') img.style.minHeight = '';
-      // Set src last, after allow rule is in place
+
+      // Keep placeholder styling until image actually loads
       img.setAttribute('src', origSrc);
       if (origSrcset) img.setAttribute('srcset', origSrcset);
+
+      img.onload = () => {
+        img.setAttribute(LOADED_ATTR, '1');
+        img.removeAttribute(PROCESSED_ATTR);
+        img.removeAttribute(LOADING_ATTR);
+        img.classList.remove(PLACEHOLDER_CLASS);
+        img.removeAttribute(ORIG_SRC_ATTR);
+        img.removeAttribute(ORIG_SRCSET_ATTR);
+        if (img.style.minWidth === '100px') img.style.minWidth = '';
+        if (img.style.minHeight === '60px') img.style.minHeight = '';
+        img.onload = null;
+        img.onerror = null;
+      };
+
+      img.onerror = () => {
+        // Image failed to load — revert to placeholder for retry
+        img.setAttribute('src', BLANK_SRC);
+        if (origSrcset) img.removeAttribute('srcset');
+        img.removeAttribute(LOADING_ATTR);
+        img.onload = null;
+        img.onerror = null;
+      };
     });
   }
 
@@ -93,11 +109,12 @@
   }
 
   function restoreAllImages() {
-    document.querySelectorAll(`img.${PLACEHOLDER_CLASS}`).forEach((img) => {
+    document.querySelectorAll(`img[${PROCESSED_ATTR}], img[${LOADING_ATTR}]`).forEach((img) => {
       const origSrc = img.getAttribute(ORIG_SRC_ATTR);
       const origSrcset = img.getAttribute(ORIG_SRCSET_ATTR);
       img.classList.remove(PLACEHOLDER_CLASS);
       img.removeAttribute(PROCESSED_ATTR);
+      img.removeAttribute(LOADING_ATTR);
       img.removeAttribute(ORIG_SRC_ATTR);
       img.removeAttribute(ORIG_SRCSET_ATTR);
       img.removeAttribute(LOADED_ATTR);
@@ -122,12 +139,10 @@
         }
         if (mutation.type === 'attributes' && mutation.target.tagName === 'IMG') {
           const img = mutation.target;
-          if (img.getAttribute(LOADED_ATTR)) continue; // user loaded, leave it
-          if (img.getAttribute(PROCESSED_ATTR) && img.getAttribute('src') === BLANK_SRC) continue;
-          // New src set by page JS (e.g. lazy loader) — intercept it
-          if (!img.getAttribute(PROCESSED_ATTR)) {
-            processImage(img);
-          }
+          if (img.getAttribute(LOADED_ATTR)) continue;
+          if (img.getAttribute(LOADING_ATTR)) continue;
+          if (img.getAttribute(PROCESSED_ATTR)) continue;
+          processImage(img);
         }
       }
     });

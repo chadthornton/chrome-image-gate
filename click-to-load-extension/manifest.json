@@ -1,9 +1,9 @@
 {
   "manifest_version": 3,
   "name": "Click to Load Images",
-  "version": "1.1",
+  "version": "1.2",
   "description": "Block images to save bandwidth, preserve layout, click to load individually",
-  "permissions": ["storage", "activeTab", "declarativeNetRequest"],
+  "permissions": ["storage", "declarativeNetRequest", "tabs"],
   "action": {
     "default_icon": "icons/icon-48.png"
   },

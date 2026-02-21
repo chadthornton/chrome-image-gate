@@ -1,13 +1,21 @@
 const BLOCK_RULE_ID = 1;
-let nextAllowId = 2;
+
+// Derive next allow rule ID from existing rules to survive SW restarts
+let nextAllowId = null;
+
+async function getNextAllowId() {
+  if (nextAllowId !== null) return nextAllowId++;
+  const rules = await chrome.declarativeNetRequest.getDynamicRules();
+  const maxId = rules.reduce((max, r) => Math.max(max, r.id), BLOCK_RULE_ID);
+  nextAllowId = maxId + 1;
+  return nextAllowId++;
+}
 
 const IMAGE_BLOCK_RULE = {
   id: BLOCK_RULE_ID,
   priority: 1,
   action: { type: 'block' },
-  condition: {
-    resourceTypes: ['image'],
-  },
+  condition: { resourceTypes: ['image'] },
 };
 
 async function enableBlocking() {
@@ -18,14 +26,33 @@ async function enableBlocking() {
 }
 
 async function disableBlocking() {
-  // Remove block rule and all allow rules
   const rules = await chrome.declarativeNetRequest.getDynamicRules();
   const ids = rules.map((r) => r.id);
   await chrome.declarativeNetRequest.updateDynamicRules({
     addRules: [],
     removeRuleIds: ids,
   });
+  nextAllowId = BLOCK_RULE_ID + 1;
 }
+
+// Remove all allow rules (keep block rule intact)
+async function clearAllowRules() {
+  const rules = await chrome.declarativeNetRequest.getDynamicRules();
+  const allowIds = rules.filter((r) => r.id !== BLOCK_RULE_ID).map((r) => r.id);
+  if (allowIds.length === 0) return;
+  await chrome.declarativeNetRequest.updateDynamicRules({
+    addRules: [],
+    removeRuleIds: allowIds,
+  });
+  nextAllowId = BLOCK_RULE_ID + 1;
+}
+
+// Clean up allow rules on navigation (new page = old allow rules irrelevant)
+chrome.tabs.onUpdated.addListener((tabId, changeInfo) => {
+  if (changeInfo.status === 'loading') {
+    clearAllowRules();
+  }
+});
 
 // Toggle enabled state on toolbar icon click
 chrome.action.onClicked.addListener(async (tab) => {
@@ -53,25 +80,37 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     return true;
   }
   if (msg.type === 'allowImage') {
-    const ruleId = nextAllowId++;
-    // Use regexFilter for exact URL matching instead of urlFilter
-    chrome.declarativeNetRequest.updateDynamicRules({
-      addRules: [{
-        id: ruleId,
-        priority: 2,
-        action: { type: 'allow' },
-        condition: {
-          regexFilter: msg.urlPattern,
-          resourceTypes: ['image'],
-        },
-      }],
-      removeRuleIds: [ruleId],
-    }).then(() => {
-      sendResponse({ ok: true });
-    }).catch((err) => {
-      console.error('Failed to add allow rule:', err);
-      sendResponse({ ok: false });
-    });
+    (async () => {
+      try {
+        const ruleId = await getNextAllowId();
+        const url = msg.url;
+
+        // Build the rule — use regexFilter for short URLs, urlFilter for long ones
+        let condition;
+        if (url.length <= 512) {
+          condition = {
+            regexFilter: url.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'),
+            resourceTypes: ['image'],
+          };
+        } else {
+          // urlFilter: use the origin + path prefix (strip query params if needed)
+          // '||' means "match domain", '*' is wildcard
+          condition = {
+            urlFilter: url,
+            resourceTypes: ['image'],
+          };
+        }
+
+        await chrome.declarativeNetRequest.updateDynamicRules({
+          addRules: [{ id: ruleId, priority: 2, action: { type: 'allow' }, condition }],
+          removeRuleIds: [ruleId],
+        });
+        sendResponse({ ok: true });
+      } catch (err) {
+        console.error('Failed to add allow rule:', err);
+        sendResponse({ ok: false, error: err.message });
+      }
+    })();
     return true;
   }
 });
@@ -83,6 +122,7 @@ chrome.runtime.onInstalled.addListener(async () => {
   chrome.action.setBadgeBackgroundColor({ color: '#666' });
 });
 
+// Ensure blocking on SW wake
 chrome.storage.local.get('enabled').then(({ enabled = true }) => {
   if (enabled) enableBlocking();
 });
